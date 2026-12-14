@@ -31,6 +31,7 @@ function githubHeaders() {
 
 let inMemoryMatchesCache = [];
 let inMemoryDeletedMatches = [];
+let inMemoryPermanentDeletedIds = [];
 let inMemoryCategoryVisibility = { Cricket: true, IPL: true, Football: true };
 let inMemorySubCategories = { Cricket: {}, IPL: {}, Football: {} };
 let inMemoryTimerState = {};
@@ -44,6 +45,35 @@ let githubWriteQueue = Promise.resolve();
 function sourceIdentityKey(item) {
   if (!item || !item.sourceId || !item.sourceMatchId) return "";
   return `${String(item.sourceId)}::${String(item.sourceMatchId)}`;
+}
+
+// Permanent-delete tombstones: these survive source refreshes and server restarts.
+function permanentIdentityKeys(item) {
+  if (!item || typeof item !== 'object') return [];
+  const keys = new Set();
+  const sourceKey = sourceIdentityKey(item);
+  if (sourceKey) keys.add(`source:${sourceKey}`);
+  for (const value of [item.fb_key, item.id, item.match_id, item.matchId]) {
+    if (value !== undefined && value !== null && String(value).trim()) {
+      keys.add(`id:${String(value).trim()}`);
+    }
+  }
+  return [...keys];
+}
+
+function isPermanentlyDeleted(item) {
+  const blocked = new Set(inMemoryPermanentDeletedIds);
+  return permanentIdentityKeys(item).some(key => blocked.has(key));
+}
+
+function filterPermanentlyDeleted(items) {
+  return (Array.isArray(items) ? items : []).filter(item => !isPermanentlyDeleted(item));
+}
+
+function addPermanentDeleteKeys(item) {
+  const keys = permanentIdentityKeys(item);
+  inMemoryPermanentDeletedIds = [...new Set([...inMemoryPermanentDeletedIds, ...keys])];
+  return keys;
 }
 
 function getSourceTombstoneKeys() {
@@ -131,10 +161,14 @@ async function fetchRawJsonFromGitHub() {
     throw new Error('GitHub matches.json must contain a JSON object');
   }
 
-  // cloudflare_matches మరియు matches రెండింటినీ కలిపి తీసుకోవడం
+  // Load permanent tombstones BEFORE loading/filtering active and recycle-bin records.
+  inMemoryPermanentDeletedIds = Array.isArray(parsedData.permanent_deleted_ids)
+    ? [...new Set(parsedData.permanent_deleted_ids.map(String))]
+    : [];
+
   const cfMatches = Array.isArray(parsedData.cloudflare_matches) ? parsedData.cloudflare_matches : [];
   const ghMatches = Array.isArray(parsedData.matches) ? parsedData.matches : [];
-  
+
   const allCombined = [...cfMatches];
   const seenIds = new Set(cfMatches.map(m => String(m.fb_key || m.id)));
   ghMatches.forEach(m => {
@@ -144,12 +178,12 @@ async function fetchRawJsonFromGitHub() {
       allCombined.push(m);
     }
   });
-  
-  inMemoryMatchesCache = allCombined;
+
+  inMemoryMatchesCache = filterPermanentlyDeleted(allCombined);
 
   const cfDeleted = Array.isArray(parsedData.cloudflare_deleted_matches) ? parsedData.cloudflare_deleted_matches : [];
   const ghDeleted = Array.isArray(parsedData.deleted_matches) ? parsedData.deleted_matches : [];
-  inMemoryDeletedMatches = [...cfDeleted, ...ghDeleted];
+  inMemoryDeletedMatches = filterPermanentlyDeleted([...cfDeleted, ...ghDeleted]);
 
   if (parsedData.category_visibility && typeof parsedData.category_visibility === 'object') inMemoryCategoryVisibility = parsedData.category_visibility;
   if (parsedData.sub_categories && typeof parsedData.sub_categories === 'object') inMemorySubCategories = parsedData.sub_categories;
@@ -498,7 +532,8 @@ async function syncAllSources() {
       catch (e) { errors.push({ id: source.id, label: source.label, error: e.message }); return []; }
     }));
     results.forEach(items => channels.push(...items));
-    sourceSyncCache = { updatedAt: Date.now(), channels, errors };
+    const filteredChannels = filterDeletedSourceMatches(filterPermanentlyDeleted(channels));
+    sourceSyncCache = { updatedAt: Date.now(), channels: filteredChannels, errors };
     return sourceSyncCache;
   } finally { sourceSyncRunning = false; }
 }
@@ -507,31 +542,31 @@ async function syncAllSources() {
 
 app.get('/api/raw-matches', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  try { 
-    if (!githubLoaded || inMemoryMatchesCache.length === 0) await fetchRawJsonFromGitHub(); 
-    res.json({ 
-      success: true, 
-      v: serverDataVersion, 
-      category_visibility: inMemoryCategoryVisibility, 
-      sub_categories: inMemorySubCategories, 
-      matches: inMemoryMatchesCache, 
-      deleted_matches: inMemoryDeletedMatches 
-    }); 
+  try {
+    if (!githubLoaded || inMemoryMatchesCache.length === 0) await fetchRawJsonFromGitHub();
+    res.json({
+      success: true,
+      v: serverDataVersion,
+      category_visibility: inMemoryCategoryVisibility,
+      sub_categories: inMemorySubCategories,
+      matches: filterPermanentlyDeleted(inMemoryMatchesCache),
+      deleted_matches: filterPermanentlyDeleted(inMemoryDeletedMatches)
+    });
   }
   catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.get('/api/matches', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  try { 
-    if (!githubLoaded || inMemoryMatchesCache.length === 0) await fetchRawJsonFromGitHub(); 
-    res.json({ 
-      v: serverDataVersion, 
-      category_visibility: inMemoryCategoryVisibility, 
-      sub_categories: inMemorySubCategories, 
-      matches: inMemoryMatchesCache, 
-      deleted_matches: inMemoryDeletedMatches 
-    }); 
+  try {
+    if (!githubLoaded || inMemoryMatchesCache.length === 0) await fetchRawJsonFromGitHub();
+    res.json({
+      v: serverDataVersion,
+      category_visibility: inMemoryCategoryVisibility,
+      sub_categories: inMemorySubCategories,
+      matches: filterPermanentlyDeleted(inMemoryMatchesCache),
+      deleted_matches: filterPermanentlyDeleted(inMemoryDeletedMatches)
+    });
   }
   catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -539,27 +574,86 @@ app.get('/api/matches', async (_req, res) => {
 app.post('/api/matches', async (req, res) => {
   try {
     const body = req.body || {};
-    if (Array.isArray(body.matches)) inMemoryMatchesCache = body.matches;
+    if (Array.isArray(body.matches)) inMemoryMatchesCache = filterPermanentlyDeleted(body.matches);
     if (Array.isArray(body.deleted_matches)) {
-      inMemoryDeletedMatches = body.deleted_matches;
+      inMemoryDeletedMatches = filterPermanentlyDeleted(body.deleted_matches);
       sourceSyncCache.updatedAt = 0;
     }
     if (body.category_visibility) inMemoryCategoryVisibility = body.category_visibility;
     if (body.sub_categories) inMemorySubCategories = body.sub_categories;
     if (body.timerStatePayload) { inMemoryTimerState = { ...inMemoryTimerState, ...body.timerStatePayload }; delete body.timerStatePayload; }
     serverDataVersion = Date.now().toString();
-    const stored = await pushJsonToGitHub({ 
-      category_visibility: inMemoryCategoryVisibility, 
-      sub_categories: inMemorySubCategories, 
-      cloudflare_matches: inMemoryMatchesCache.filter(m => m._dbSource === 'cloudflare'), 
-      matches: inMemoryMatchesCache.filter(m => m._dbSource !== 'cloudflare'), 
-      cloudflare_deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource === 'cloudflare'), 
-      deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource !== 'cloudflare'), 
-      stream_sources: inMemoryStreamSources 
+    const stored = await pushJsonToGitHub({
+      category_visibility: inMemoryCategoryVisibility,
+      sub_categories: inMemorySubCategories,
+      cloudflare_matches: inMemoryMatchesCache.filter(m => m._dbSource === 'cloudflare'),
+      matches: inMemoryMatchesCache.filter(m => m._dbSource !== 'cloudflare'),
+      cloudflare_deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource === 'cloudflare'),
+      deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource !== 'cloudflare'),
+      permanent_deleted_ids: inMemoryPermanentDeletedIds,
+      stream_sources: inMemoryStreamSources
     });
     if (!stored) throw new Error('Database persistence failed');
     res.json({ success: true, v: serverDataVersion, persisted: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+// Permanently delete a match from active data, recycle bin, and future source imports.
+app.post('/api/matches/permanent-delete', async (req, res) => {
+  let previousMatches;
+  let previousDeleted;
+  let previousTombstones;
+  try {
+    if (!githubLoaded) await fetchRawJsonFromGitHub();
+    const body = req.body || {};
+    const target = body.match && typeof body.match === 'object' ? body.match : body;
+    const keys = permanentIdentityKeys(target);
+    if (!keys.length) {
+      return res.status(400).json({
+        success: false,
+        error: 'Match identity missing. Send id, fb_key, or sourceId + sourceMatchId.'
+      });
+    }
+
+    previousMatches = inMemoryMatchesCache;
+    previousDeleted = inMemoryDeletedMatches;
+    previousTombstones = inMemoryPermanentDeletedIds;
+
+    addPermanentDeleteKeys(target);
+    const activeBefore = inMemoryMatchesCache.length;
+    const recycleBefore = inMemoryDeletedMatches.length;
+    inMemoryMatchesCache = filterPermanentlyDeleted(inMemoryMatchesCache);
+    inMemoryDeletedMatches = filterPermanentlyDeleted(inMemoryDeletedMatches);
+
+    const stored = await pushJsonToGitHub({
+      category_visibility: inMemoryCategoryVisibility,
+      sub_categories: inMemorySubCategories,
+      cloudflare_matches: inMemoryMatchesCache.filter(m => m._dbSource === 'cloudflare'),
+      matches: inMemoryMatchesCache.filter(m => m._dbSource !== 'cloudflare'),
+      cloudflare_deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource === 'cloudflare'),
+      deleted_matches: inMemoryDeletedMatches.filter(m => m._dbSource !== 'cloudflare'),
+      permanent_deleted_ids: inMemoryPermanentDeletedIds,
+      stream_sources: inMemoryStreamSources
+    });
+    if (!stored) throw new Error('Database persistence failed');
+
+    serverDataVersion = Date.now().toString();
+    sourceSyncCache.updatedAt = 0;
+    return res.json({
+      success: true,
+      permanentDeleted: true,
+      removedFromActive: activeBefore - inMemoryMatchesCache.length,
+      removedFromRecycleBin: recycleBefore - inMemoryDeletedMatches.length,
+      v: serverDataVersion,
+      persisted: true
+    });
+  } catch (error) {
+    // Roll back in-memory state if GitHub persistence fails.
+    if (previousMatches) inMemoryMatchesCache = previousMatches;
+    if (previousDeleted) inMemoryDeletedMatches = previousDeleted;
+    if (previousTombstones) inMemoryPermanentDeletedIds = previousTombstones;
+    return res.status(500).json({ success: false, permanentDeleted: false, persisted: false, error: error.message });
+  }
 });
 
 app.get('/api/matches/version', async (_req, res) => {
@@ -573,11 +667,6 @@ app.get('/api/matches/version', async (_req, res) => {
 
 app.get('/api/timer-state', (_req, res) => res.json(inMemoryTimerState));
 
-
-// ---------------------------------------------------------------------------
-// Public score lookup for Cricbuzz / ESPN match URLs.
-// Returns a consistent payload consumed by the existing IPTV admin + score sync.
-// ---------------------------------------------------------------------------
 function decodeScoreHtml(value) {
   return String(value || '')
     .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
@@ -717,7 +806,7 @@ app.get('/api/parse-source', async (req, res) => {
   try {
     const source = { id: 'manual_parse', label: 'Manual Source', url: String(req.query.url) };
     const parsedMatches = await fetchAndParseSource(source);
-    const matches = filterDeletedSourceMatches(parsedMatches);
+    const matches = filterDeletedSourceMatches(filterPermanentlyDeleted(parsedMatches));
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, count: matches.length, matches, suppressedDeleted: parsedMatches.length - matches.length });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -726,7 +815,7 @@ app.get('/api/parse-source', async (req, res) => {
 app.get('/api/sync-stream-sources', async (_req, res) => {
   try {
     const data = await syncAllSources();
-    const matches = filterDeletedSourceMatches(data.channels || []);
+    const matches = filterDeletedSourceMatches(filterPermanentlyDeleted(data.channels || []));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       success: true,
